@@ -122,6 +122,15 @@ impl Portal {
             Err(LoginError { bad_credentials: is_bad_credentials(&message), message, html, trace })
         };
 
+        // 合盖后系统短暂唤醒、Wi-Fi 刚重连时，第一次外网探测常常失败，其实本机仍已认证；
+        // 这时提交会得到"认证失败 (0x01000001)"。提交前再确认一次。
+        // 必须在打开登录页之前探测：探测被门户拦截后，网关会作废刚打开登录页时的会话，
+        // 再提交也是"认证失败 (0x01000001)"
+        if self.is_online() {
+            trace.push("外网已可访问，不再提交登录".into());
+            return Ok(Login { trace, already: true });
+        }
+
         let page = match self.http.get(&entry) {
             Ok(r) => {
                 trace.push(format!("GET {entry} → {}", describe(&r)));
@@ -141,13 +150,8 @@ impl Portal {
             }
             return fail("网关显示已认证，但暂时还不能上网".into(), Some(page), trace);
         }
-        // 合盖后系统短暂唤醒、Wi-Fi 刚重连时，第一次外网探测常常失败，网关登录页也照样显示表单，
-        // 其实本机仍已认证；这时提交会得到"认证失败 (0x01000001)"。提交前再确认一次
-        if self.is_online() {
-            trace.push("外网已可访问，不再提交登录".into());
-            return Ok(Login { trace, already: true });
-        }
 
+        // 打开登录页之后到提交之前不要再发外网探测，理由见上
         let mut html = String::new();
         match self.http.post_form(
             &format!("{base}/login"),
@@ -541,10 +545,16 @@ mod flow_tests {
 
     /// 模拟外网探测地址：online 为 true 时返回 Success，否则返回门户拦截页。
     fn probe_server(online: Arc<AtomicBool>) -> String {
+        probe_server_with(online, || {})
+    }
+
+    /// 同上；被拦截时额外调用 on_captive，用来模拟网关因拦截而改变状态。
+    fn probe_server_with(online: Arc<AtomicBool>, on_captive: impl Fn() + Send + 'static) -> String {
         serve(Log::default(), "PROBE", move |_, _, _| {
             let body = if online.load(Ordering::SeqCst) {
                 "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"
             } else {
+                on_captive();
                 "<html>portal</html>"
             };
             ("200 OK", String::new(), body.into())
@@ -637,7 +647,46 @@ mod flow_tests {
 
         let login = portal(&online).login(&gw, None, "2021000000", "x").ok().expect("应当视为已认证");
         assert!(login.already);
-        assert_eq!(*log.lock().unwrap(), ["GW GET /index cookie=false"]);
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// 外网探测被门户拦截后，网关会作废之前打开登录页时的会话，再提交就是"认证失败 (0x01000001)"。
+    /// 所以打开登录页和提交之间不能再探测外网。
+    #[test]
+    fn no_probe_between_login_page_and_submit() {
+        let log: Log = Arc::default();
+        let online = Arc::new(AtomicBool::new(false));
+        let session = Arc::new(AtomicBool::new(false));
+        let reset = session.clone();
+        let probe = probe_server_with(online.clone(), move || reset.store(false, Ordering::SeqCst));
+        let up = online.clone();
+        let gw = serve(log.clone(), "GW", move |path, _, _| match path {
+            "POST /login" if !session.load(Ordering::SeqCst) => (
+                "200 OK",
+                String::new(),
+                "<div class=\"ui error message\">认证失败 (0x01000001)</div>".into(),
+            ),
+            "POST /login" => ("200 OK", String::new(), "<h3>正在拨号，请等待...</h3>".into()),
+            "GET /dial" => {
+                up.store(true, Ordering::SeqCst);
+                ("200 OK", String::new(), "{\"code\": 0}".into())
+            }
+            _ => {
+                session.store(true, Ordering::SeqCst);
+                ("200 OK", String::new(), "<form></form>".into())
+            }
+        });
+
+        let portal = Portal { probes: vec![(format!("{probe}/hotspot-detect.html"), false)], ..Portal::new() };
+        let login = match portal.login(&gw, None, "2021000000", "x") {
+            Ok(login) => login,
+            Err(e) => panic!("登录失败：{}；trace={:?}", e.message, e.trace),
+        };
+        assert!(!login.already);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["GW GET /index cookie=false", "GW POST /login cookie=true", "GW GET /dial cookie=true"]
+        );
     }
 
     /// 已认证时提交会得到"认证失败 (0x01000001)"错误框；外网能访问就不算失败。
